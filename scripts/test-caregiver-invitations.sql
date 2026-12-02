@@ -352,3 +352,64 @@ begin
 end $audit$;
 reset role;
 select 'PASS: RLS privacy intake authorizes own household only' as result;
+
+
+-- Additional fail-closed regressions for the native receipt boundary.
+-- An event identifier must never be accepted for a different event type.
+set role anon;
+do $audit$
+declare
+  rejected boolean := false;
+begin
+  begin
+    perform public.native_device_report_once(
+      repeat('a',48),'sos_opened','event-1700000000000-abc123'
+    );
+  exception when others then rejected := true;
+  end;
+  if not rejected then
+    raise exception 'Previously received event ID was reused for another event type';
+  end if;
+end $audit$;
+reset role;
+
+do $audit$
+declare
+  receipts integer;
+  revision bigint;
+  receipt_time timestamptz;
+begin
+  select count(*),min(server_received_at) into receipts,receipt_time
+    from public.naknak_native_event_receipts
+    where client_event_id='event-1700000000000-abc123';
+  if receipts <> 1 or receipt_time is null
+    or receipt_time < now()-interval '10 minutes'
+    or receipt_time > now()+interval '1 minute' then
+    raise exception 'Native event receipt missing or server timestamp invalid';
+  end if;
+  select rev into revision from public.naknak_state
+    where household_id='11111111-1111-4111-8111-111111111111';
+  if revision <> 1 then
+    raise exception 'Rejected event replay changed household revision';
+  end if;
+end $audit$;
+
+-- Revocation must prevent a previously valid device credential from reporting.
+delete from public.naknak_devices where device_secret=repeat('a',48);
+set role anon;
+do $audit$
+declare
+  rejected boolean := false;
+begin
+  begin
+    perform public.native_device_report_once(
+      repeat('a',48),'check_in_ok','event-1700000000002-abc123'
+    );
+  exception when others then rejected := true;
+  end;
+  if not rejected then
+    raise exception 'Revoked device could still report an event';
+  end if;
+end $audit$;
+reset role;
+select 'PASS: changed-type replays, authoritative receipt times, revoked device credentials' as result;
